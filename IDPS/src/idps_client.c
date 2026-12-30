@@ -11,7 +11,10 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "idps_identity.h"
+
 struct canidps_client {
+    struct idps_roles roles;
     int fd,enforce,reconnect,attempted;
     uint64_t timeout_ns,pending;
     char path[sizeof(((struct sockaddr_un *)0)->sun_path)];
@@ -36,7 +39,7 @@ static int connect_peer(canidps_client *c,uint64_t deadline)
     if (c->attempted && !c->reconnect) return -1;
     c->attempted=1;
     struct stat st;
-    if (lstat(c->path,&st) || !S_ISSOCK(st.st_mode) || st.st_uid!=geteuid() || (st.st_mode&0077)) return -1;
+    if (idps_socket_directory(c->path,&c->roles) || lstat(c->path,&st) || !S_ISSOCK(st.st_mode) || st.st_uid!=c->roles.worker || st.st_gid!=c->roles.gateway_group || (st.st_mode&0777)!=0660) return -1;
     int fd=socket(AF_UNIX,SOCK_SEQPACKET|SOCK_NONBLOCK|SOCK_CLOEXEC,0); if (fd<0) return -1;
     struct sockaddr_un address={0}; address.sun_family=AF_UNIX; strcpy(address.sun_path,c->path);
     if (connect(fd,(struct sockaddr *)&address,sizeof(address))) {
@@ -44,8 +47,8 @@ static int connect_peer(canidps_client *c,uint64_t deadline)
         int error=0; socklen_t length=sizeof(error);
         if (getsockopt(fd,SOL_SOCKET,SO_ERROR,&error,&length) || error) { close(fd); return -1; }
     }
-    struct ucred peer; socklen_t length=sizeof(peer);
-    if (getsockopt(fd,SOL_SOCKET,SO_PEERCRED,&peer,&length) || peer.uid!=geteuid()) { close(fd); return -1; }
+    struct ucred peer;
+    if (!idps_peer(fd,c->roles.worker,&peer)) { close(fd); return -1; }
     c->fd=fd; return 0;
 }
 canidps_client *canidps_client_create(const char *path,int enforce,uint64_t timeout_us,const char *hash,int reconnect)
@@ -54,6 +57,7 @@ canidps_client *canidps_client_create(const char *path,int enforce,uint64_t time
         (enforce!=0 && enforce!=1) || (reconnect!=0 && reconnect!=1) ||
         (enforce && (!timeout_us || timeout_us>CANIDPS_MAX_TIMEOUT_US)) || (!enforce && (timeout_us || hash))) return NULL;
     canidps_client *c=calloc(1,sizeof(*c)); if (!c) return NULL;
+    if (idps_load_roles(&c->roles,0)) { free(c); return NULL; }
     if (enforce && canidps_unhex(hash,c->policy_hash,32)) { free(c); return NULL; }
     c->fd=-1; c->enforce=enforce; c->reconnect=reconnect; c->timeout_ns=timeout_us*1000; strcpy(c->path,path); return c;
 }

@@ -11,6 +11,23 @@ int main(int argc,char **argv)
     if (argc==2 && !std::strcmp(argv[1],"--definition")) {
         std::puts(IdpsAdapter::definition_hash());return 0;
     }
+    if (argc==3 && !std::strcmp(argv[1],"--reject-peer")) {
+        const char *digest="0000000000000000000000000000000000000000000000000000000000000000";
+        auto *client=canidps_client_create(argv[2],1,20'000,digest,1);
+        CHECK(client!=nullptr);
+        if (!client) return TEST_REPORT();
+        canidps_frame frame{};
+        frame.sequence=1;
+        frame.timestamp_ns=1;
+        std::strcpy(frame.interface_name,"vxcan_gw");
+        CHECK_EQ_INT(canidps_client_decide(client,&frame),CANIDPS_BYPASS);
+        canidps_client_stats stats{};
+        canidps_client_get_stats(client,&stats);
+        CHECK_EQ_INT(stats.failures,1);
+        CHECK_EQ_INT(stats.drop_candidates,0);
+        canidps_client_destroy(client);
+        return TEST_REPORT();
+    }
     VehicleStateCache cache;
     CanInputValidator validator;
     std::mutex mutex;

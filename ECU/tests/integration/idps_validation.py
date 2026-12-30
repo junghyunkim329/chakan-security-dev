@@ -25,8 +25,8 @@ def last_report(path):
 
 
 def prepare(c,name,mode,recovery='restart'):
-    out=c.out/name;out.mkdir();os.chown(out,c.user.pw_uid,c.user.pw_gid)
-    local=c.runtime/name;local.mkdir(mode=0o700);os.chown(local,c.user.pw_uid,c.user.pw_gid)
+    out=c.out/name;c.evidence_dir(out,c.worker_user)
+    local=c.runtime/name;c.socket_dir(local,c.worker_user)
     policy=out/'policy.json';policy.write_bytes((c.out/'enforce/policy.json').read_bytes())
     config=json.loads((c.root/'config/vsomeip/gateway.json').read_text())
     config['network']=f'idps-{c.run_id}-{name}';config['logging']['console']='false'
@@ -35,14 +35,14 @@ def prepare(c,name,mode,recovery='restart'):
     def worker(folder='worker',once=True):
         command=[c.root/'IDPS/build/canidpsd','--socket',sock,'--policy',policy,'--mode',mode,'--output-dir',out/folder]
         if once:command+=['--once']
-        p=c.launch(c.gw,command,out/(folder+'-process'))
+        p=c.launch(c.gw,command,out/(folder+'-process'),c.worker_user)
         c.wait(sock.exists,p,'worker');return p
     def gateway(duration):
         command=['env',f'VSOMEIP_CONFIGURATION={conf}',c.root/'build/vehicle_gateway','--iface',c.cif,
                  '--duration-s',str(duration),'--idps-socket',sock,'--idps-mode',mode,
                  '--idps-recovery',recovery,'--idps-marker',c.marker,'--idps-run-id',c.run_id]
         if mode=='enforce':command+=['--idps-timeout-us',str(c.timeout_us),'--idps-policy-sha256',hashlib.sha256(policy.read_bytes()).hexdigest()]
-        p=c.launch(c.gw,command,out/'gateway')
+        p=c.launch(c.gw,command,out/'gateway',c.gateway_user)
         c.wait(lambda:'[gateway] start iface=' in (out/'gateway.stderr').read_text(),p,'Gateway')
         return p
     def inject(counter,rpm,label,rounds=10,interval=.02):
@@ -109,7 +109,7 @@ def faults(c,repeat):
 def body(c):
     out,sock,policy,conf,start_worker,_,_=prepare(c,'body_core','enforce')
     worker=start_worker()
-    probe=c.launch(c.gw,[c.root/'build/test_idps_adapter',sock,hashlib.sha256(policy.read_bytes()).hexdigest()],out/'probe')
+    probe=c.launch(c.gw,[c.root/'build/test_idps_adapter',sock,hashlib.sha256(policy.read_bytes()).hexdigest()],out/'probe',c.gateway_user)
     probe.wait(timeout=10);worker.wait(timeout=5)
     m=json.loads((out/'worker/manifest.json').read_text())
     passed=probe.returncode==0 and worker.returncode==0 and m['status']=='complete' and m['frames']==3 and m['applied_drops']==1
@@ -122,11 +122,11 @@ def body(c):
 def receive_backlog(c):
     name='receive_backlog'
     print('[CAN IDPS] receive_backlog: 10ms CAN input, 15ms ALLOW, 20ms timeout',flush=True)
-    out=c.out/name;out.mkdir();os.chown(out,c.user.pw_uid,c.user.pw_gid)
+    out=c.out/name;out.mkdir()
     # Keep the private IPC socket path short and within this run's owned runtime.
-    local=c.runtime/name;local.mkdir(mode=0o700);os.chown(local,c.user.pw_uid,c.user.pw_gid)
+    local=c.runtime/name;local.mkdir(mode=0o700);os.chown(local,c.gateway_user.pw_uid,c.gateway_user.pw_gid)
     probe=c.launch(c.gw,['python3','-I',c.root/'ECU/tests/integration/idps_receive_backlog.py',
-        '--iface',c.cif,'--output',local],out/'probe')
+        '--iface',c.cif,'--output',local],out/'probe',c.gateway_user)
     c.wait(lambda:(local/'ready').exists(),probe,'CAN backlog probe')
     c.run('ip','netns','exec',c.veh,'python3','-I',c.inject_script,'--inject',c.vif,'0','1000',
         out/'labels.jsonl',c.tx_marker,c.run_id,'16','0.01')

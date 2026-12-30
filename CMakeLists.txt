@@ -187,7 +187,17 @@ set_tests_properties(test_can_receive PROPERTIES TIMEOUT 5)
 add_executable(test_idps_adapter ECU/tests/unit/test_idps_adapter.cpp)
 target_include_directories(test_idps_adapter PRIVATE ECU/tests/unit)
 target_link_libraries(test_idps_adapter PRIVATE sil_gateway)
-add_test(NAME test_idps_adapter COMMAND test_idps_adapter)
+# Local transport fixtures exercise timing/cache behavior under one test UID.
+# Deployment tests link test_idps_adapter and vehicle_gateway against the real transport.
+add_library(idps_fixture_client OBJECT IDPS/src/idps_client.c)
+target_include_directories(idps_fixture_client PRIVATE IDPS/include)
+target_compile_options(idps_fixture_client PRIVATE -include ${CMAKE_SOURCE_DIR}/IDPS/tests/support/local_accounts.h)
+foreach(t test_can_receive test_idps_adapter)
+    add_executable(${t}_fixture ECU/tests/unit/${t}.cpp $<TARGET_OBJECTS:idps_fixture_client>)
+    target_include_directories(${t}_fixture PRIVATE ECU/tests/unit)
+    target_link_libraries(${t}_fixture PRIVATE sil_gateway)
+endforeach()
+add_test(NAME test_idps_adapter COMMAND test_idps_adapter_fixture)
 
 add_executable(test_lin ECU/tests/unit/test_lin.c)
 target_include_directories(test_lin PRIVATE ECU/tests/unit)

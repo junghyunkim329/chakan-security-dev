@@ -54,6 +54,24 @@ ROAD는 [논문](https://doi.org/10.1371/journal.pone.0296879)을 통한 탐지 
 
 사용한 데이터셋 ZIP·CSV·정상 주행 로그와 실행별 정책·이벤트·결과는 로컬 `IDPS/docs/results/`에만 보관하고 `.gitignore`로 제외한다. 저장소에는 구현·테스트·재현 명령과 선별한 분석 근거를 남긴다. 원본은 위 공식 출처에서 별도로 확보해야 한다. 이 보관 방침은 원저작자의 라이선스 조건을 변경하지 않는다.
 
+## Gateway IPC 실계정 검증
+
+일반 작업 계정에서 ECU와 IDPS를 빌드한다. 배포자가 신뢰한 빌드에서 다음 명령으로 시험 이미지를 만들고 출력된 SHA-256을 보관한다. 이미지에는 상대 경로로 찾을 수 있는 vSomeIP 라이브러리와 실제 Gateway·worker가 들어간다.
+
+```bash
+cmake --build build
+cmake --build IDPS/build
+python3 ECU/scripts/run/package-idps-test.py /tmp/idps-test.tar.gz
+```
+
+관리자는 각각 전용 primary group을 가진 로그인 불가 서비스 계정 `vehicle-gateway`와 `vehicle-idps`를 준비한다. 일반 작업 계정은 두 그룹 모두에 속하지 않아야 한다. 이미지를 root 전용 경로에 복사하고 보관한 SHA-256을 대조한 뒤, root가 소유한 빈 디렉터리에 `tar --no-same-owner`로 풀어 서비스 계정에 읽기·탐색을 허용한다. 배포 이미지와 모든 상위 경로에서 일반 계정의 쓰기를 금지한다. 일반 작업 계정의 터미널에서 설치 경로를 사용해 실행한다.
+
+```bash
+sudo bash "$DEPLOY/ECU/scripts/run/idps-can-test.sh" --decision-timeout-us 20000 --extended
+```
+
+`SUDO_USER`가 없는 관리자 셸에서는 `SIL_WORKSPACE_USER`에 시험할 일반 계정 이름을 지정한다. 20000µs는 이 시험의 SIL 입력이다. 첫 observe 시험은 파일 소유권이 일치해도 커널 peer가 다른 연결을 Gateway가 거부하는지, 작업 계정의 경로 생성·연결을 차단하는지, 시험 중 소켓 접근 그룹만 추가한 작업 UID를 worker가 첫 메시지 전에 거부하는지 검사한다. 거부 후 세 증거 파일은 비어 있어야 하고 정상 Gateway가 접속해야 한다. 확장 시험은 worker 재시작 뒤 정상·차단 판정과 기록을 다시 확인한다. 배포 이미지의 `IDPS/docs/results/` 아래에 실행별 manifest와 verdict가 남는다.
+
 ## 빌드·실행
 
 저장소 루트에서 실행한다. C 실행 프로그램은 Python이나 `libcanids.so`를 호출하지 않고 탐지 코어를 직접 링크한다. native 의존성은 json-c·libarchive·OpenSSL Crypto다. Python 3 표준 라이브러리는 외부 프로파일 생성·평가에만 필요하며 pytest는 개발 테스트에 사용한다.

@@ -24,7 +24,7 @@ def main(iface,output):
     errors=[];endpoint=output/'peer.sock';digest='11'*32
     with socket.socket(socket.AF_CAN,socket.SOCK_RAW,socket.CAN_RAW) as rx, socket.socket(socket.AF_UNIX,socket.SOCK_SEQPACKET) as server:
         configure_engine_filter(rx)
-        rx.bind((iface,));server.bind(str(endpoint));endpoint.chmod(0o600);server.listen(1);server.settimeout(5)
+        rx.bind((iface,));server.bind(str(endpoint));endpoint.chmod(0o660);server.listen(1);server.settimeout(5)
         def peer():
             try:
                 with server.accept()[0] as conn:
@@ -38,7 +38,7 @@ def main(iface,output):
                         assert len(ack)==96 and struct.unpack('!H',ack[6:8])[0]==3
             except BaseException as exc:errors.append(repr(exc))
         thread=threading.Thread(target=peer,daemon=True);thread.start()
-        proc=subprocess.Popen([str(ROOT/'build/test_can_receive'),str(rx.fileno()),str(endpoint),digest],
+        proc=subprocess.Popen([str(ROOT/'build/test_can_receive_fixture'),str(rx.fileno()),str(endpoint),digest],
             pass_fds=[rx.fileno()],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
         try:
             assert proc.stdout.readline().strip()=='READY'

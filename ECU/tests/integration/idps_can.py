@@ -88,10 +88,36 @@ def wait_for(check,proc,what):
         time.sleep(.02)
     raise RuntimeError(f'{what} did not become ready; inspect local logs')
 
+def socket_dir(path, worker):
+    path.mkdir()
+    os.chown(path, 0, worker.pw_gid)
+    path.chmod(0o771)
+
+
+def evidence_dir(path, worker):
+    path.mkdir()
+    os.chown(path, worker.pw_uid, worker.pw_gid)
+    path.chmod(0o755)
+
+
 def main(timeout_us,extended=False,normal_duration_s=0):
     if os.geteuid()!=0:raise SystemExit('Run this CAN integration test as root.')
-    user=pwd.getpwuid(ROOT.stat().st_uid)
-    if user.pw_uid==0:raise SystemExit('A non-root workspace owner is required.')
+    # This privileged harness and its binaries/configuration are the deployment
+    # image. Install a trusted snapshot before exposing the workspace account.
+    for path in [ROOT, *ROOT.parents]:
+        if path.stat().st_uid or path.stat().st_mode & 0o022:
+            raise SystemExit('Run from a root-owned deployment tree with protected ancestors.')
+    workspace_name=os.environ.get('SIL_WORKSPACE_USER') or os.environ.get('SUDO_USER')
+    if not workspace_name or workspace_name=='root':
+        raise SystemExit('From a root shell, set SIL_WORKSPACE_USER to the ordinary workspace account.')
+    user=pwd.getpwnam(workspace_name)
+    gateway_user=pwd.getpwnam('vehicle-gateway')
+    worker_user=pwd.getpwnam('vehicle-idps')
+    accounts=[user,gateway_user,worker_user]
+    if len({a.pw_uid for a in accounts})!=3 or any(a.pw_uid==0 for a in accounts):
+        raise SystemExit('Three distinct non-root service and workspace accounts are required.')
+    if worker_user.pw_gid==gateway_user.pw_gid or set(os.getgrouplist(user.pw_name,user.pw_gid)) & {worker_user.pw_gid,gateway_user.pw_gid}:
+        raise SystemExit('Use private service groups without workspace membership.')
     for path in [ROOT/'build/vehicle_gateway',ROOT/'IDPS/build/canidpsd']:
         if not path.is_file():raise SystemExit(f'Build first as the workspace owner: {path}')
     identity=hashlib.sha256(':'.join(hashlib.sha256((ROOT/p).read_bytes()).hexdigest() for p in
@@ -108,25 +134,31 @@ def main(timeout_us,extended=False,normal_duration_s=0):
         'ECU/tests/integration/idps_receive_backlog.py','ECU/src/gateway/can_receive.hpp','ECU/src/gateway/gateway_main.cpp',
         'ECU/src/gateway/vehicle_state_cache.cpp','ECU/src/gateway/vehicle_state_cache.hpp',
         'ECU/src/gateway/idps_adapter.cpp','ECU/src/gateway/idps_environment.cpp',
-        'IDPS/src/idps_main.c','IDPS/src/idps_client.c','IDPS/src/idps_wire.c',
+        'IDPS/src/idps_identity.h','IDPS/src/idps_main.c','IDPS/src/idps_client.c','IDPS/src/idps_wire.c',
         'config/signals/can.yaml','config/diagnostics/uds.yaml']
     binaries=['build/vehicle_gateway','IDPS/build/canidpsd','build/ecu_engine','build/ecu_brake',
         'build/ecu_steering','build/vehicle_state_consumer','build/test_idps_adapter','build/test_can_receive']
     (out/'run-manifest.json').write_text(json.dumps({'schema_version':1,'run_id':suffix,
         'started':datetime.now(ZoneInfo('Asia/Seoul')).isoformat(),'command':sys.argv,
-        'commit':run('runuser','-u',user.pw_name,'--','git','-C',ROOT,'rev-parse','HEAD').strip(),
+        'commit':(ROOT/'deployment-commit').read_text().strip() if (ROOT/'deployment-commit').is_file() else run('git','-C',ROOT,'rev-parse','HEAD').strip(),
         'kernel':os.uname().release,'machine':os.uname().machine,'cpu_count':os.cpu_count(),
         'definition_sha256':identity,'timeout_us_test_input':timeout_us,'extended':extended,
         'normal_duration_s_per_mode':normal_duration_s,'kernel_socket_drop_measurement':'SO_RXQ_OVFL last-delivered cumulative snapshot; unreported tail possible',
+        'gateway_uid':gateway_user.pw_uid,'worker_uid':worker_user.pw_uid,'workspace_uid':user.pw_uid,
         'source_sha256':{p:hashlib.sha256((ROOT/p).read_bytes()).hexdigest() for p in source_paths if (ROOT/p).is_file()},
         'binary_sha256':{p:hashlib.sha256((ROOT/p).read_bytes()).hexdigest() for p in binaries if (ROOT/p).is_file()}},indent=2))
-    runtime=Path('/run/vehicle-sil')/f'idps-{suffix}'
-    runtime.mkdir(parents=True,mode=0o700)
-    os.chown(runtime,user.pw_uid,user.pw_gid)
+    # Create only our private run directory beneath the OS-owned /run.
+    # A pre-existing shared /run/vehicle-sil may allow group writes.
+    runtime=Path('/run')/f'chakan-idps-{suffix}'
+    runtime.mkdir(mode=0o755)
+    runtime.chmod(0o755)
     created=[]; procs=[]; handles=[]; verdicts=[]
-    def launch(ns,command,stem):
+    def launch(ns,command,stem,account=None):
+        account=account or user
+        groups=['--groups',str(gateway_user.pw_gid)] if account==worker_user else ['--clear-groups']
         stdout=open(stem.with_suffix('.stdout'),'w'); stderr=open(stem.with_suffix('.stderr'),'w'); handles.extend([stdout,stderr])
-        proc=subprocess.Popen(['ip','netns','exec',ns,'runuser','-u',user.pw_name,'--']+[str(x) for x in command],
+        proc=subprocess.Popen(['ip','netns','exec',ns,'setpriv','--reuid',str(account.pw_uid),'--regid',str(account.pw_gid),
+            *groups,'--reset-env','--no-new-privs','--','env',f'LD_LIBRARY_PATH={ROOT}/lib']+[str(x) for x in command],
             stdout=stdout,stderr=stderr,start_new_session=True)
         procs.append(proc);return proc
     try:
@@ -156,8 +188,8 @@ def main(timeout_us,extended=False,normal_duration_s=0):
         (out/'network.json').write_text(json.dumps({'namespace':gw,'interface':actual,'run_id':suffix},indent=2))
         for case in ['observe','enforce','worker_failed']:
             print(f'[CAN IDPS] {case}: real vxcan → Gateway → native worker/cache',flush=True)
-            caseout=out/case;caseout.mkdir();os.chown(caseout,user.pw_uid,user.pw_gid)
-            local=runtime/case;local.mkdir(mode=0o700);os.chown(local,user.pw_uid,user.pw_gid)
+            caseout=out/case;evidence_dir(caseout,worker_user)
+            local=runtime/case;socket_dir(local,worker_user)
             policy=caseout/'policy.json'
             policy.write_text(json.dumps({'schema_version':1,'kind':'registered_frame_patterns','definition_sha256':identity,
                 'purpose':'sil_test','rules':[{'id':'TEST_ONLY_RPM_7000','can_id':256,'dlc':8,
@@ -167,13 +199,36 @@ def main(timeout_us,extended=False,normal_duration_s=0):
             config['logging']['console']='false'
             conf=caseout/'vsomeip.json';conf.write_text(json.dumps(config))
             sock=local/'decision.sock'; mode='observe' if case=='observe' else 'enforce'
+            if case=='observe':
+                # Correct inode metadata, different kernel peer. The client must
+                # close before sending a query or consuming a verdict.
+                with socket.socket(socket.AF_UNIX,socket.SOCK_SEQPACKET) as listener:
+                    listener.bind(str(sock))
+                    os.chown(sock,worker_user.pw_uid,gateway_user.pw_gid)
+                    sock.chmod(0o660)
+                    listener.listen(1)
+                    listener.settimeout(3)
+                    probe=launch(gw,[ROOT/'build/test_idps_adapter','--reject-peer',sock],caseout/'peer-check',gateway_user)
+                    with listener.accept()[0] as connected:
+                        connected.settimeout(2)
+                        if connected.recv(1) or probe.wait(timeout=3)!=0:
+                            raise RuntimeError('Gateway accepted a different kernel peer')
+                sock.unlink()
             worker=launch(gw,[ROOT/'IDPS/build/canidpsd','--socket',sock,'--policy',policy,'--mode',mode,
-                '--output-dir',caseout/'worker','--once'],caseout/'worker-process')
+                '--output-dir',caseout/'worker','--once'],caseout/'worker-process',worker_user)
             wait_for(sock.exists,worker,'IDPS worker')
+            if case=='observe':
+                for groups, access in [(['--clear-groups'],'ordinary'), (['--groups',str(gateway_user.pw_gid)],'socket-group')]:
+                    run('setpriv','--reuid',str(user.pw_uid),'--regid',str(user.pw_gid),*groups,
+                        '--no-new-privs','--reset-env','--','python3','-I',
+                        ROOT/'ECU/tests/integration/idps_credentials.py',sock,access)
+                for name in ['observations.jsonl','ids-events.jsonl','applications.jsonl']:
+                    if (caseout/'worker'/name).stat().st_size:
+                        raise RuntimeError('Unauthenticated connection produced evidence')
             command=['env',f'VSOMEIP_CONFIGURATION={conf}',ROOT/'build/vehicle_gateway','--iface',cif,'--duration-s','2',
                 '--idps-socket',sock,'--idps-mode',mode,'--idps-recovery','restart','--idps-marker',marker,'--idps-run-id',suffix]
             if mode=='enforce':command+=['--idps-timeout-us',str(timeout_us),'--idps-policy-sha256',hashlib.sha256(policy.read_bytes()).hexdigest()]
-            gateway=launch(gw,command,caseout/'gateway')
+            gateway=launch(gw,command,caseout/'gateway',gateway_user)
             wait_for(lambda:'[gateway] start iface=' in (caseout/'gateway.stderr').read_text(),gateway,'Gateway')
             run('ip','netns','exec',veh,'python3','-I',__file__,'--inject',vif,'0','1000',caseout/'normal-labels.jsonl',tx_marker,suffix)
             if case=='worker_failed':
@@ -203,7 +258,8 @@ def main(timeout_us,extended=False,normal_duration_s=0):
             if case=='worker_failed':ok=ok and stats['bypasses']>0
             if case!='worker_failed':
                 manifest=json.loads((caseout/'worker/manifest.json').read_text())
-                ok=ok and manifest['status']=='complete' and manifest['frames']==80
+                ok=ok and manifest['status']=='complete' and manifest['frames']==80 and manifest['sessions']==1
+                ok=ok and manifest['rejected_peers']==(1 if case=='observe' else 0)
                 if case=='enforce':ok=ok and manifest['applied_drops']==10
             verdicts.append({'case':case,'passed':bool(ok),'gateway_report':report})
             print(f'[CAN IDPS] {case}: {"PASS" if ok else "FAIL"}, frames={report["frames_read"]}, rpm={stats["last_rpm"]}, blocked={stats["blocked_frames"]}',flush=True)
@@ -213,7 +269,8 @@ def main(timeout_us,extended=False,normal_duration_s=0):
             spec=importlib.util.spec_from_file_location('idps_validation',ROOT/'ECU/tests/integration/idps_validation.py')
             module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
             ctx=SimpleNamespace(root=ROOT,out=out,runtime=runtime,gw=gw,veh=veh,ap=ap,cif=cif,vif=vif,
-                marker=marker,tx_marker=tx_marker,run_id=suffix,identity=identity,user=user,launch=launch,
+                marker=marker,tx_marker=tx_marker,run_id=suffix,identity=identity,user=user,worker_user=worker_user,gateway_user=gateway_user,launch=launch,
+                socket_dir=socket_dir,evidence_dir=evidence_dir,
                 run=run,stop=stop,wait=wait_for,timeout_us=timeout_us,inject_script=Path(__file__))
             verdicts.append(module.receive_backlog(ctx))
             if extended and verdicts[-1]['passed']:
@@ -238,7 +295,7 @@ def main(timeout_us,extended=False,normal_duration_s=0):
             elif p.is_dir():p.rmdir()
             else:p.unlink()
         runtime.rmdir()
-        for p in [out,*out.rglob('*')]:os.chown(p,user.pw_uid,user.pw_gid,follow_symlinks=False)
+
 
 if __name__=='__main__':
     def terminate(signum,_frame):raise KeyboardInterrupt(f'termination signal {signum}')

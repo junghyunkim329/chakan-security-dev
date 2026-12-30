@@ -25,7 +25,7 @@ class Stats(ct.Structure):
 @pytest.fixture(scope='module')
 def native(tmp_path_factory):
     target = tmp_path_factory.mktemp('client-build') / 'client.so'
-    subprocess.run(['cc', '-shared', '-fPIC', '-std=c11', '-Wall', '-Wextra', '-Werror',
+    subprocess.run(['cc', '-shared', '-fPIC', '-std=c11', '-include', str(ROOT/'IDPS/tests/support/local_accounts.h'), '-Wall', '-Wextra', '-Werror',
                     '-I', str(ROOT/'IDPS/include'), str(ROOT/'IDPS/src/idps_client.c'),
                     str(ROOT/'IDPS/src/idps_wire.c'), '-o', str(target)], check=True)
     lib = ct.CDLL(str(target))
@@ -47,7 +47,7 @@ def listener(tmp_path):
             server.bind(str(endpoint))
         except PermissionError:
             pytest.skip('sandbox prohibits UNIX bind; execute in the CAN test environment')
-        endpoint.chmod(0o600)
+        endpoint.chmod(0o660)
         server.listen(2)
         server.settimeout(3)
         yield server, str(endpoint).encode()

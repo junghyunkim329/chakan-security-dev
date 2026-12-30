@@ -16,9 +16,12 @@ DEFINITION = '42' * 32  # Explicit synthetic SIL identity, never a deployment de
 @pytest.fixture(scope='module')
 def worker(tmp_path_factory):
     build = tmp_path_factory.mktemp('idps-build')
-    subprocess.run(['cmake', '-S', str(ROOT / 'IDPS'), '-B', str(build)], check=True, capture_output=True)
-    result = subprocess.run(['cmake', '--build', str(build), '--target', 'canidpsd'], capture_output=True, text=True)
-    assert result.returncode == 0, result.stderr
+    runtime = build / 'policy.o'
+    flags = ['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-I', str(ROOT/'IDPS/include')]
+    subprocess.run([*flags, '-c', ROOT/'IDPS/src/runtime_policy.c', '-o', runtime], check=True)
+    subprocess.run([*flags, '-include', ROOT/'IDPS/tests/support/local_accounts.h',
+                    ROOT/'IDPS/src/idps_main.c', ROOT/'IDPS/src/idps_wire.c', runtime,
+                    '-ljson-c', '-lcrypto', '-o', build/'canidpsd'], check=True)
     return build / 'canidpsd'
 
 def policy_file(folder, rules=(), purpose='observation'):
@@ -27,9 +30,11 @@ def policy_file(folder, rules=(), purpose='observation'):
                             'definition_sha256': DEFINITION, 'purpose': purpose, 'rules': list(rules)}))
     return p
 
-def packet(sequence=1, kind=1, status=0, action=0, identity=DEFINITION, dlc=8, data=b'\x12' + bytes(7)):
+def packet(sequence=1, kind=1, status=0, action=0, identity=DEFINITION, dlc=8, data=b'\x12' + bytes(7), *, timestamp=None):
+    if timestamp is None:
+        timestamp = sequence * 10_000_000
     return struct.pack('!4sHHQQIIBB5xB8s32s16s', b'CIDP', 1, kind, sequence,
-                       sequence * 10_000_000, 0x100, status, dlc, action, 0, data,
+                       timestamp, 0x100, status, dlc, action, 0, data,
                        bytes.fromhex(identity), b'vxcan_gw')
 
 def start(worker, folder, policy, mode='observe'):
@@ -89,6 +94,28 @@ def test_registered_test_pattern_and_actual_application_are_separate(worker, tmp
     assert manifest['status'] == 'complete' and manifest['frames'] == 1
     assert manifest['candidates'] == 1 and manifest['applied_drops'] == 1
     assert rows(tmp_path / 'result/applications.jsonl')[0]['action'] == 'idps_drop'
+
+def test_sequence_orders_queries_and_preserves_ingress_timestamps(worker, tmp_path):
+    p = policy_file(tmp_path, [{'id': 'TEST', 'can_id': 0x100, 'dlc': 8,
+                             'mask': 'ff00000000000000', 'value': '1200000000000000'}], 'sil_test')
+    proc, client = start(worker, tmp_path, p, 'enforce')
+    timestamps = [20_000_000, 19_956_899]
+    for sequence, timestamp in enumerate(timestamps, start=1):
+        client.send(packet(sequence=sequence, kind=2, timestamp=timestamp))
+        reply = client.recv(1024)
+        assert struct.unpack('!4sHHQII32s', reply)[3:5] == (sequence, 1)
+        client.send(packet(sequence=sequence, kind=3, action=2, timestamp=timestamp))
+    # Advancing the timestamp does not make an old sequence eligible again.
+    client.send(packet(sequence=1, kind=2, timestamp=30_000_000))
+    assert client.recv(1024) == b''
+    finish(proc, client)
+    result = tmp_path / 'result'
+    for name in ['observations.jsonl', 'applications.jsonl']:
+        assert [(r['sequence'], r['source_timestamp_ns']) for r in rows(result / name)] == list(enumerate(timestamps, 1))
+    manifest = json.loads((result / 'manifest.json').read_text())
+    assert manifest['frames'] == manifest['applied_drops'] == 2
+    assert manifest['protocol_errors'] == 1 and manifest['unconfirmed'] == 0
+
 
 def test_missing_application_ack_is_not_reported_as_success(worker, tmp_path):
     p = policy_file(tmp_path, [{'id': 'TEST', 'can_id': 0x100, 'dlc': 8,

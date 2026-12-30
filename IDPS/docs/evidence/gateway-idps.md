@@ -9,7 +9,7 @@
 | 위치 | 책임 |
 | --- | --- |
 | `IDPS/include/canidps.h`, `src/idps_wire.c` | 버전 1 고정 길이 big-endian IPC. 원본 CAN storage와 잘못된 DLC도 보안 관측으로 보존한다. C 구조체 padding을 전송하지 않는다. |
-| `IDPS/src/idps_client.c` | 동일 UID local peer, nonblocking 관측/적용 결과 전송, 명시적 전체 요청 deadline, 순번·정책 hash 검증과 오류 시 우회 |
+| `IDPS/src/idps_client.c` | worker 전용 UID 및 소켓 소유권·권한 검사, nonblocking 관측/적용 결과 전송, 명시적 전체 요청 deadline, 순번·정책 hash 검증과 오류 시 우회 |
 | `IDPS/src/idps_main.c` | 별도 C11 프로세스. SIL 정의에 묶인 등록 패턴 정책, 원본 관측·보안 후보·실제 적용 결과 기록 |
 | `ECU/src/gateway/idps_adapter.*` | 기존 codec/cache 연결. 판정을 기다릴 때 cache mutex를 잡지 않는다. 정상 반영·기존 거부·추가 거부를 구분한다. |
 | `ECU/src/gateway/idps_environment.cpp` | 현재 namespace inode·ifindex·vxcan kind와 root 소유 marker·run ID 확인 |
@@ -45,7 +45,7 @@ Gateway 활성화에는 socket·mode·recovery·marker·run ID가 필요하다. 
 | 적용 위치 | 이미 존재하는 Gateway cache 반영 경계를 사용한다. 기존 차량 역할·권한 경계를 유지한다. | 같은 CAN에서 다른 ECU가 이미 받은 frame을 제거하거나 버스 DoS를 해소하는 기능은 아니다. |
 | 차량 사양 | 현재 CAN YAML의 프로젝트 PDU를 사용한다. 공개 RAV4 전환이나 현대 AutoHack용 decoder 완료를 가정하지 않는다. | OEM/차종별 신호·권한·운영 상태 정의 확보 후 별도 정책으로 검증한다. |
 | 등록 패턴 | 공개 N-IDPS의 등록 패턴·적용 전 검증 취지를 참고했다. 시험 signature는 유효 범위 RPM=7000이며 추가 거부 경로를 확인하는 인위적 fixture다. | 이 값이 공격이라는 실차 근거는 없다. 실제 배포 정책으로 사용하지 않는다. |
-| 실행 플랫폼 | Linux C worker와 Gateway C++ process를 분리해 worker 종료/지연을 우회한다. | MCU/RTOS의 task·메모리·watchdog 격리와 같지 않다. 같은 UID·root·kernel 장애는 격리하지 못한다. |
+| 실행 플랫폼 | Linux C worker와 Gateway C++ process를 분리해 worker 종료/지연을 우회한다. | MCU/RTOS의 task·메모리·watchdog 격리와 같지 않다. 일반 작업 계정과 두 전용 서비스 계정을 분리한다. 전용 계정 자체·root·kernel 침해는 범위 밖이다. |
 | 오류 시 전달 유지 | 사용자가 선택한 추가 예방 오류 처리다. 기존 CRC/counter/범위·권한·상태 검사를 해제하지 않는다. | 실제 기능별 fail-open/fail-closed는 안전 분석·OEM 요구로 별도 결정해야 한다. |
 | cache/BodyControl | 추가 거부 frame은 정상값과 freshness를 갱신하지 않는다. 기존 stale 표시와 차량 상태 검사를 유지한다. | 0x100이 차단되어 freshness가 저하되면 Window 요청도 거부될 수 있다. 전체 LIN/BodyControl 영향 시험은 별도다. |
 | 복구 | 실행자가 선택한 restart/reconnect 동작과 정책·순번 검증을 구현한다. | 자동 복구 시간·재시도 정책을 OEM 값으로 만들지 않는다. stateful 탐지는 별도 재동기화가 필요하다. |
@@ -64,7 +64,8 @@ root 가상 CAN 실행 요청 명령:
 
 ```bash
 cd /home/shsh/chakan-security
-bash ECU/scripts/run/idps-can-test.sh --decision-timeout-us 20000
+# 서비스 계정과 배포 이미지 준비는 IDPS/README.md의 Gateway IPC 절 참조
+sudo bash "$DEPLOY/ECU/scripts/run/idps-can-test.sh" --decision-timeout-us 20000
 ```
 
 `20000us`는 이 재현 명령의 명시적 시험 입력이며 배포 기본값이 아니다. 이 시험은 새로 소유한 namespace에서 관측·등록 패턴 추가 거부·worker 종료 시 전달 유지를 비교한다. 결과는 `IDPS/docs/results/*_idps_can_*/`에 저장한다. 정상 30분, 공격 seed 고정 5회, 전체 CAN→SOME/IP p99·BodyControl·복구·부하 장시간 시험까지 통과했다는 뜻은 아니다.
@@ -213,3 +214,15 @@ receive_backlog는 실제 vxcan에서 EngineStatus 16개를 수신했다. 송신
 worker는 같은 peer PID의 마지막 미확인 QUERY를 연결 종료 뒤에도 기억한다. 같은 PID의 재연결 첫 패킷이 동일 sequence·timestamp·CAN ID·DLC·8-byte payload·검증 상태·정의 hash·interface를 가진 `OBSERVATION(bypassed=1)`이고 실제 동작이 추가 차단이 아닌 경우에만 그 QUERY의 우회 결과로 기록한다. 원본 QUERY와 우회 결과는 observations에서 구분하며, 같은 우회 결과를 applications에 중복 기록하지 않는다. frame·후보 수를 두 번 세지 않으며 미확인은 해소한다. wire format과 추가 차단 정책은 유지한다. 그 외 중복·변경된 frame·재연결 APPLIED는 기존 단조 검사에 따라 거부한다. 첫 재연결이 빈 연결 또는 잘못된 packet으로 끝나면 복구 기회를 소비하고 미확인 기록을 유지한다. 후속 PID로 바뀌거나 결과 없이 종료하면 미확인은 그대로 남긴다.
 
 실제 C client와 C worker 사이에서 첫 reply의 send만 시험 전용 LD_PRELOAD fixture로 지연시켰다. client의 명시적 20ms timeout→같은 frame 우회 보고→다음 frame 판정을 확인한다. 회귀 명령: `python3 -m pytest -q IDPS/tests/test_idps_reconnect.py IDPS/tests/test_idps_process.py IDPS/tests/test_idps_client_faults.py`. 이는 로컬 IPC 장애 회귀이며 물리 CAN·전체 차량 예방·WCET 검증이 아니다. 근거는 누적 R155 §7.3.7(c)의 분석 데이터 보전 취지와 project.md §10.1의 후보·적용·오류 우회 구분이다.
+
+### 이슈 #1 전용 계정 실계정 시험 (2026-12-30)
+
+실행 ID `2eb3f1c4`에서 Gateway UID 994와 worker UID 993으로 observe/enforce를 기동했다. observe의 커널 peer 불일치 probe는 4/4 통과했다. 일반 작업 계정의 디렉터리 생성·소켓 연결 거부, 소켓 그룹만 허용한 작업 UID의 즉시 거부, 정상 Gateway 연결 전 세 증거 파일이 비어 있다는 검사도 통과했다. worker 재시작 시험 두 회에서 각각 160 frame, 서비스 중단 중 우회 40건, 재연결 후 차단 10건, 적용 확인 실패 0건을 관찰했다. 숫자 UID는 해당 머신의 배포값이다.
+
+확장 판정은 10건 중 9건 통과다. `worker_delayed-r2`는 정상 구간 25번의 적용까지 기록한 뒤 protocol error 1건으로 세션을 끝냈다. 인증 거부·미확인 적용·순번 공백은 각각 0건이었다. 이 실행의 manifest는 거부 조건과 거부한 패킷의 값을 기록하지 않아 개별 원인을 확정할 수 없다. 남은 반복 시험은 이 실행에서 수행되지 않았다.
+
+진단 재실행 `3f607e17`은 observe와 worker_failed가 통과하고 enforce에서 중단됐다. enforce의 worker stderr는 인증된 session 1에서 QUERY sequence 51 (이전 50, pending=0)의 환산 수신 시각 2467690877126640 ns가 이전 2467690877169741 ns보다 43,101 ns 작아 순서 검사에 걸렸음을 보여준다. Gateway는 80개를 수신했고 판정 50개 이후 30개를 우회해 추가 차단이 3건에 그쳤다. 확장 케이스는 실행되지 않았다. §5.4의 보수적 clock offset 갱신은 환산 시각의 단조 순서를 보장하지 않는다. 진단 로그는 이 실행의 거부 조건을 확인하며 offset 증가의 원인까지 특정하지는 않는다.
+
+사용자 확정에 따라 worker는 새 프레임의 순서를 IPC 순번으로 검증하며 환산 수신 시각은 원본 그대로 기록한다. 회귀 시험은 확인된 43,101 ns 시각 역전을 재현해 연속 순번 두 건의 판정·적용·기록과, 더 늦은 시각을 가진 과거 순번의 거부를 확인한다. QUERY와 적용·복구 결과의 동일 프레임 검사는 시각까지 대조한다.
+
+수정 커밋 `4ad6c9f`의 실계정 vxcan 확장 실행 `20261230-214643_idps_can_2d22d1b6`에서 20/20 통과했다. 작업/Gateway/worker UID는 각각 1001/994/993이었다. Gateway 상대 검사는 4/4였고, observe는 작업 계정의 경로 생성·접속 제한, worker의 비인가 UID 거부 및 정상 기록 미생성을 확인했다. enforce는 등록 패턴 10건을 차단했다. worker 지연·재시작·observer 포화는 각각 5회 통과했고, 재시작 시험마다 중단 중 우회 40건, 복구 후 차단 10건, 적용 확인 실패 0건이었다. backlog와 BodyControl native 경계도 통과했다. 실행 manifest의 worker 소스·CAN 실행기 SHA-256을 작업 파일과 대조했다. 검증 범위는 Linux SIL 로컬 IPC와 가상 CAN이다.

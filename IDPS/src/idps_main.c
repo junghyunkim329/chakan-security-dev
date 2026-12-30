@@ -12,6 +12,8 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include "idps_identity.h"
+
 volatile sig_atomic_t rt_interrupted=0;
 static void stop(int sig) { (void)sig; rt_interrupted=1; }
 typedef struct pattern { unsigned id,dlc; unsigned char mask[8],value[8]; const char *name; struct pattern *next; } pattern;
@@ -76,13 +78,13 @@ int main(int argc,char **argv)
     }
     int enforce=!strcmp(mode,"enforce"),result=2,fd=-1,bound=0; policy p={0};
     FILE *frames=NULL,*events=NULL,*applications=NULL;
-    uint64_t count=0,candidates=0,applied=0,errors=0,unconfirmed=0,gaps=0; unsigned session=0;
-    pid_t source_pid=-1; uint64_t source_sequence=0,source_time=0;
+    uint64_t count=0,candidates=0,applied=0,errors=0,rejected_peers=0,unconfirmed=0,gaps=0; unsigned session=0;
+    pid_t source_pid=-1; uint64_t source_sequence=0;
     int pending=0; canidps_frame previous={0};
-    char *parent=strdup(path),*manifest_path=NULL; char run[33],exe[65]; unsigned char random[16];
-    if (!parent || asprintf(&manifest_path,"%s/manifest.json",dir)<0) goto end;
-    *strrchr(parent,'/')=0; struct stat st;
-    if (stat(parent,&st) || !S_ISDIR(st.st_mode) || st.st_uid!=geteuid() || (st.st_mode&0077) || load_policy(&p,policy_path,enforce) ||
+    struct idps_roles roles;
+    char *manifest_path=NULL; char run[33],exe[65]; unsigned char random[16];
+    if (asprintf(&manifest_path,"%s/manifest.json",dir)<0) goto end;
+    if (idps_load_roles(&roles,1) || idps_socket_directory(path,&roles) || load_policy(&p,policy_path,enforce) ||
         getrandom(random,sizeof(random),0)!=(ssize_t)sizeof(random) || rt_hash_file("/proc/self/exe",exe) || mkdir(dir,0700)) goto end;
     for (unsigned i=0;i<16;++i) snprintf(run+2*i,3,"%02x",random[i]);
     frames=output(dir,"observations.jsonl"); events=output(dir,"ids-events.jsonl"); applications=output(dir,"applications.jsonl");
@@ -91,19 +93,19 @@ int main(int argc,char **argv)
     struct sockaddr_un address={0}; address.sun_family=AF_UNIX; strcpy(address.sun_path,path);
     mode_t old=umask(0077); int rc=bind(fd,(struct sockaddr *)&address,sizeof(address)); umask(old);
     if (rc) goto end;
-    bound=1; if (listen(fd,1)) goto end;
+    bound=1; if (chown(path,(uid_t)-1,roles.gateway_group) || chmod(path,0660) || listen(fd,1)) goto end;
     struct sigaction sa={0}; sa.sa_handler=stop; sigemptyset(&sa.sa_mask); sigaction(SIGINT,&sa,NULL); sigaction(SIGTERM,&sa,NULL); signal(SIGPIPE,SIG_IGN);
     result=0;
     while (!rt_interrupted) {
         int peer=accept4(fd,NULL,NULL,SOCK_CLOEXEC); if (peer<0) { if (errno==EINTR) continue; result=2; break; }
-        struct ucred cred; socklen_t len=sizeof(cred);
-        if (getsockopt(peer,SOL_SOCKET,SO_PEERCRED,&cred,&len) || cred.uid!=geteuid()) { ++errors; close(peer); continue; }
+        struct ucred cred;
+        if (!idps_peer(peer,roles.gateway,&cred)) { ++rejected_peers; close(peer); continue; }
         ++session;
         if (source_pid!=cred.pid) {
             unconfirmed+=pending!=0; pending=0;
-            source_pid=cred.pid; source_sequence=0; source_time=0;
+            source_pid=cred.pid; source_sequence=0;
         }
-        uint64_t last=source_sequence,last_time=source_time;
+        uint64_t last=source_sequence;
         int recovery=pending; char *iface=NULL; char current_iface[16]={0};
         while (!rt_interrupted) {
             unsigned char packet[97]; ssize_t n=recv(peer,packet,sizeof(packet),0);
@@ -111,8 +113,14 @@ int main(int argc,char **argv)
             if (n<0 && (errno==ECONNRESET || errno==ENOTCONN)) break;
             if (!n) break;
             canidps_frame f; unsigned kind,action,bypass;
-            if (n<0 || canidps_decode(packet,(size_t)n,&f,&kind,&action,&bypass) || memcmp(f.definition_hash,p.definition,32) ||
-                (current_iface[0] && strcmp(f.interface_name,current_iface))) { ++errors; break; }
+            if (n<0 || canidps_decode(packet,(size_t)n,&f,&kind,&action,&bypass)) {
+                fprintf(stderr,"IDPS packet read/decode failure: session=%u last=%" PRIu64 " bytes=%zd\n",session,last,n);
+                ++errors; break;
+            }
+            if (memcmp(f.definition_hash,p.definition,32) || (current_iface[0] && strcmp(f.interface_name,current_iface))) {
+                fprintf(stderr,"IDPS definition/interface mismatch: session=%u sequence=%" PRIu64 "\n",session,f.sequence);
+                ++errors; break;
+            }
             if (!iface) { strcpy(current_iface,f.interface_name); json_object *s=json_object_new_string(f.interface_name);
                 iface=strdup(json_object_to_json_string_ext(s,JSON_C_TO_STRING_PLAIN)); json_object_put(s); if (!iface) { result=2; break; } }
             const char *actions[]={"forwarded","baseline_rejected","idps_drop","diagnostic_ignored"};
@@ -128,15 +136,24 @@ int main(int argc,char **argv)
                 ++unconfirmed; pending=0;
             }
             if (kind==CANIDPS_APPLIED) {
-                if (!pending || !same_frame(&f,&previous)) { ++errors; break; }
+                if (!pending || !same_frame(&f,&previous)) {
+                    fprintf(stderr,"IDPS application mismatch: session=%u sequence=%" PRIu64 " pending=%d\n",session,f.sequence,pending);
+                    ++errors; break;
+                }
                 pending=0; applied+=action==CANIDPS_DROPPED;
                 if (record(applications,&f,iface,run,p.hash_hex,session,"application","",actions[action],bypass)) { result=2; break; }
                 continue;
             }
-            if (pending || f.sequence<=last || (last && f.timestamp_ns<last_time) || (kind==CANIDPS_QUERY && !enforce)) { ++errors; break; }
+            /* Conservative clock conversion can move the ingress timestamp
+             * backwards. The IPC sequence defines frame order. */
+            if (pending || f.sequence<=last || (kind==CANIDPS_QUERY && !enforce)) {
+                fprintf(stderr,"IDPS input order/mode rejection: session=%u kind=%u pending=%d sequence=%" PRIu64
+                    " last=%" PRIu64 " timestamp=%" PRIu64 "\n",
+                    session,kind,pending,f.sequence,last,f.timestamp_ns);
+                ++errors; break;
+            }
             gaps+=f.sequence-last-1;
-            last=f.sequence; last_time=f.timestamp_ns; ++count;
-            source_sequence=last; source_time=last_time;
+            last=source_sequence=f.sequence; ++count;
             if (record(frames,&f,iface,run,p.hash_hex,session,"observation","",kind==CANIDPS_QUERY ? "pending":actions[action],bypass)) { result=2; break; }
             if (f.status && f.status!=CANIDPS_DIAGNOSTIC_STATUS && record(events,&f,iface,run,p.hash_hex,session,"security","GATEWAY_INPUT_REJECTED","baseline_reject",0)) { result=2; break; }
             const pattern *r=match(&p,&f); candidates+=r!=NULL;
@@ -169,7 +186,7 @@ int main(int argc,char **argv)
         json_object_object_add(m,"prevention_enabled",json_object_new_boolean(enforce));
         rt_jstr(m,"definition_sha256",string(item(p.doc,"definition_sha256")));
         rt_jint(m,"frames",count); rt_jint(m,"candidates",candidates); rt_jint(m,"applied_drops",applied); rt_jint(m,"protocol_errors",errors);
-        rt_jint(m,"unconfirmed",unconfirmed); rt_jint(m,"sequence_gaps",gaps); rt_jint(m,"sessions",session);
+        rt_jint(m,"rejected_peers",rejected_peers); rt_jint(m,"unconfirmed",unconfirmed); rt_jint(m,"sequence_gaps",gaps); rt_jint(m,"sessions",session);
         rt_jstr(m,"claim_boundary","SIL local IPC; candidate != applied result; no physical CAN or OEM enforcement claim");
         if (rt_write_json(manifest_path,m)) result=2;
         json_object_put(m);
@@ -181,5 +198,5 @@ end:
     if (applications && fclose(applications)) result=2;
     if (fd>=0) close(fd);
     if (bound) unlink(path);
-    free(parent); free(manifest_path); free(p.rules); json_object_put(p.doc); return result;
+    free(manifest_path); free(p.rules); json_object_put(p.doc); return result;
 }
