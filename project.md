@@ -658,6 +658,8 @@ DID는 프로젝트 내부 값이며 OEM DID가 아니다.
 
 소켓 디렉터리는 root:worker 전용 그룹 0771, 상위 디렉터리는 root 소유로 그룹·기타 쓰기를 금지한다. worker는 Gateway 그룹을 supplementary group으로 받아 worker:Gateway 그룹 소켓을 0660으로 설정한다. Gateway는 소켓의 소유자·그룹·모드와 연결된 worker의 커널 UID를 검사하고, worker는 accept 후 Gateway UID 확인을 마친 다음 메시지를 읽는다. 새 연결마다 SO_PEERCRED를 다시 검사한다. PID는 관측 순번의 연속성 처리에만 사용한다. 인증이 실패하면 정상 포렌식 레코드를 작성하지 않고 기존 Gateway의 BYPASS 및 baseline 검증을 적용한다. 배포자·root·전용 계정 자체의 침해는 이 SIL 검증 범위 밖이다.
 
+프레임 순서는 인증된 소스의 IPC 순번으로 검사한다. §5.4의 보수적 clock offset 갱신으로 환산 수신 시각이 역전될 수 있으므로 worker는 시각을 수정하지 않고 기록한다. QUERY와 APPLIED 또는 재연결 복구 결과를 대조할 때는 여전히 같은 시각과 프레임 내용이 필요하다. Gateway freshness에는 원래 환산 수신 시각을 적용한다.
+
 근거는 누적 UN R155 §7.3.7(c), 지정 KISA 매뉴얼의 외부 입력 검증·로그 보호, [COVESA vSomeIP 로컬 자격 검사](https://github.com/COVESA/vsomeip/blob/master/documentation/vsomeipConfiguration.md#security)와 [AOSP 차량 HAL 역할 분리](https://android.googlesource.com/platform/system/sepolicy/+/refs/heads/main/private/hal_vehicle.te)다. 계정 이름과 Linux 권한은 이 SIL의 배포 선택이다.
 
 

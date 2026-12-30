@@ -79,7 +79,7 @@ int main(int argc,char **argv)
     int enforce=!strcmp(mode,"enforce"),result=2,fd=-1,bound=0; policy p={0};
     FILE *frames=NULL,*events=NULL,*applications=NULL;
     uint64_t count=0,candidates=0,applied=0,errors=0,rejected_peers=0,unconfirmed=0,gaps=0; unsigned session=0;
-    pid_t source_pid=-1; uint64_t source_sequence=0,source_time=0;
+    pid_t source_pid=-1; uint64_t source_sequence=0;
     int pending=0; canidps_frame previous={0};
     struct idps_roles roles;
     char *manifest_path=NULL; char run[33],exe[65]; unsigned char random[16];
@@ -103,9 +103,9 @@ int main(int argc,char **argv)
         ++session;
         if (source_pid!=cred.pid) {
             unconfirmed+=pending!=0; pending=0;
-            source_pid=cred.pid; source_sequence=0; source_time=0;
+            source_pid=cred.pid; source_sequence=0;
         }
-        uint64_t last=source_sequence,last_time=source_time;
+        uint64_t last=source_sequence;
         int recovery=pending; char *iface=NULL; char current_iface[16]={0};
         while (!rt_interrupted) {
             unsigned char packet[97]; ssize_t n=recv(peer,packet,sizeof(packet),0);
@@ -144,15 +144,16 @@ int main(int argc,char **argv)
                 if (record(applications,&f,iface,run,p.hash_hex,session,"application","",actions[action],bypass)) { result=2; break; }
                 continue;
             }
-            if (pending || f.sequence<=last || (last && f.timestamp_ns<last_time) || (kind==CANIDPS_QUERY && !enforce)) {
+            /* Conservative clock conversion can move the ingress timestamp
+             * backwards. The IPC sequence defines frame order. */
+            if (pending || f.sequence<=last || (kind==CANIDPS_QUERY && !enforce)) {
                 fprintf(stderr,"IDPS input order/mode rejection: session=%u kind=%u pending=%d sequence=%" PRIu64
-                    " last=%" PRIu64 " timestamp=%" PRIu64 " last_timestamp=%" PRIu64 "\n",
-                    session,kind,pending,f.sequence,last,f.timestamp_ns,last_time);
+                    " last=%" PRIu64 " timestamp=%" PRIu64 "\n",
+                    session,kind,pending,f.sequence,last,f.timestamp_ns);
                 ++errors; break;
             }
             gaps+=f.sequence-last-1;
-            last=f.sequence; last_time=f.timestamp_ns; ++count;
-            source_sequence=last; source_time=last_time;
+            last=source_sequence=f.sequence; ++count;
             if (record(frames,&f,iface,run,p.hash_hex,session,"observation","",kind==CANIDPS_QUERY ? "pending":actions[action],bypass)) { result=2; break; }
             if (f.status && f.status!=CANIDPS_DIAGNOSTIC_STATUS && record(events,&f,iface,run,p.hash_hex,session,"security","GATEWAY_INPUT_REJECTED","baseline_reject",0)) { result=2; break; }
             const pattern *r=match(&p,&f); candidates+=r!=NULL;
