@@ -113,8 +113,14 @@ int main(int argc,char **argv)
             if (n<0 && (errno==ECONNRESET || errno==ENOTCONN)) break;
             if (!n) break;
             canidps_frame f; unsigned kind,action,bypass;
-            if (n<0 || canidps_decode(packet,(size_t)n,&f,&kind,&action,&bypass) || memcmp(f.definition_hash,p.definition,32) ||
-                (current_iface[0] && strcmp(f.interface_name,current_iface))) { ++errors; break; }
+            if (n<0 || canidps_decode(packet,(size_t)n,&f,&kind,&action,&bypass)) {
+                fprintf(stderr,"IDPS packet read/decode failure: session=%u last=%" PRIu64 " bytes=%zd\n",session,last,n);
+                ++errors; break;
+            }
+            if (memcmp(f.definition_hash,p.definition,32) || (current_iface[0] && strcmp(f.interface_name,current_iface))) {
+                fprintf(stderr,"IDPS definition/interface mismatch: session=%u sequence=%" PRIu64 "\n",session,f.sequence);
+                ++errors; break;
+            }
             if (!iface) { strcpy(current_iface,f.interface_name); json_object *s=json_object_new_string(f.interface_name);
                 iface=strdup(json_object_to_json_string_ext(s,JSON_C_TO_STRING_PLAIN)); json_object_put(s); if (!iface) { result=2; break; } }
             const char *actions[]={"forwarded","baseline_rejected","idps_drop","diagnostic_ignored"};
@@ -130,12 +136,20 @@ int main(int argc,char **argv)
                 ++unconfirmed; pending=0;
             }
             if (kind==CANIDPS_APPLIED) {
-                if (!pending || !same_frame(&f,&previous)) { ++errors; break; }
+                if (!pending || !same_frame(&f,&previous)) {
+                    fprintf(stderr,"IDPS application mismatch: session=%u sequence=%" PRIu64 " pending=%d\n",session,f.sequence,pending);
+                    ++errors; break;
+                }
                 pending=0; applied+=action==CANIDPS_DROPPED;
                 if (record(applications,&f,iface,run,p.hash_hex,session,"application","",actions[action],bypass)) { result=2; break; }
                 continue;
             }
-            if (pending || f.sequence<=last || (last && f.timestamp_ns<last_time) || (kind==CANIDPS_QUERY && !enforce)) { ++errors; break; }
+            if (pending || f.sequence<=last || (last && f.timestamp_ns<last_time) || (kind==CANIDPS_QUERY && !enforce)) {
+                fprintf(stderr,"IDPS input order/mode rejection: session=%u kind=%u pending=%d sequence=%" PRIu64
+                    " last=%" PRIu64 " timestamp=%" PRIu64 " last_timestamp=%" PRIu64 "\n",
+                    session,kind,pending,f.sequence,last,f.timestamp_ns,last_time);
+                ++errors; break;
+            }
             gaps+=f.sequence-last-1;
             last=f.sequence; last_time=f.timestamp_ns; ++count;
             source_sequence=last; source_time=last_time;
