@@ -224,3 +224,5 @@ worker는 같은 peer PID의 마지막 미확인 QUERY를 연결 종료 뒤에�
 진단 재실행 `3f607e17`은 observe와 worker_failed가 통과하고 enforce에서 중단됐다. enforce의 worker stderr는 인증된 session 1에서 QUERY sequence 51 (이전 50, pending=0)의 환산 수신 시각 2467690877126640 ns가 이전 2467690877169741 ns보다 43,101 ns 작아 순서 검사에 걸렸음을 보여준다. Gateway는 80개를 수신했고 판정 50개 이후 30개를 우회해 추가 차단이 3건에 그쳤다. 확장 케이스는 실행되지 않았다. §5.4의 보수적 clock offset 갱신은 환산 시각의 단조 순서를 보장하지 않는다. 진단 로그는 이 실행의 거부 조건을 확인하며 offset 증가의 원인까지 특정하지는 않는다.
 
 사용자 확정에 따라 worker는 새 프레임의 순서를 IPC 순번으로 검증하며 환산 수신 시각은 원본 그대로 기록한다. 회귀 시험은 확인된 43,101 ns 시각 역전을 재현해 연속 순번 두 건의 판정·적용·기록과, 더 늦은 시각을 가진 과거 순번의 거부를 확인한다. QUERY와 적용·복구 결과의 동일 프레임 검사는 시각까지 대조한다.
+
+수정 커밋 `4ad6c9f`의 실계정 vxcan 확장 실행 `20261230-214643_idps_can_2d22d1b6`에서 20/20 통과했다. 작업/Gateway/worker UID는 각각 1001/994/993이었다. Gateway 상대 검사는 4/4였고, observe는 작업 계정의 경로 생성·접속 제한, worker의 비인가 UID 거부 및 정상 기록 미생성을 확인했다. enforce는 등록 패턴 10건을 차단했다. worker 지연·재시작·observer 포화는 각각 5회 통과했고, 재시작 시험마다 중단 중 우회 40건, 복구 후 차단 10건, 적용 확인 실패 0건이었다. backlog와 BodyControl native 경계도 통과했다. 실행 manifest의 worker 소스·CAN 실행기 SHA-256을 작업 파일과 대조했다. 검증 범위는 Linux SIL 로컬 IPC와 가상 CAN이다.
