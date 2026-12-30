@@ -17,7 +17,7 @@ def test_worker_stall_reports_wait_and_kernel_drops(tmp_path):
     executable = tmp_path/'receive-probe'
     client = tmp_path/'client.o'; wire = tmp_path/'wire.o'
     for source, target in [('idps_client.c', client), ('idps_wire.c', wire)]:
-        subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-c',
+        subprocess.run(['cc', '-std=c11', '-include', str(ROOT/'IDPS/tests/support/local_accounts.h'), '-Wall', '-Wextra', '-Werror', '-c',
             '-I', str(ROOT/'IDPS/include'), str(ROOT/'IDPS/src'/source), '-o', str(target)], check=True)
     # The probe's overflow mode uses the real CanReceive and client; remove unused
     # cache-mode sections at link time rather than replacing production code.
@@ -34,7 +34,7 @@ def test_worker_stall_reports_wait_and_kernel_drops(tmp_path):
         rx.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
         rx.bind(('127.0.0.1', 0))
         endpoint = tmp_path/'peer.sock'
-        peer.bind(str(endpoint)); endpoint.chmod(0o600);peer.listen(1);peer.settimeout(3)
+        peer.bind(str(endpoint)); endpoint.chmod(0o660);peer.listen(1);peer.settimeout(3)
         query_seen = threading.Event(); release = threading.Event(); errors = []
         def stopped_worker():
             try:

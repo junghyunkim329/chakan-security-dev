@@ -7,13 +7,13 @@ import subprocess
 import time
 
 import pytest
+from IDPS.tests.test_idps_process import worker
 
 ROOT=Path(__file__).resolve().parents[3]
 
 
-def test_registered_drop_preserves_freshness_boundary_and_body_recovery(tmp_path):
-    driver=ROOT/'build/test_idps_adapter'
-    worker=ROOT/'IDPS/build/canidpsd'
+def test_registered_drop_preserves_freshness_boundary_and_body_recovery(tmp_path, worker):
+    driver=ROOT/'build/test_idps_adapter_fixture'
     assert driver.is_file() and worker.is_file(), 'Build the ECU and IDPS targets first'
     with socket.socket(socket.AF_UNIX,socket.SOCK_SEQPACKET) as probe:
         try:probe.bind(str(tmp_path/'permission-probe'))

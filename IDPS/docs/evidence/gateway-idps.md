@@ -9,7 +9,7 @@
 | 위치 | 책임 |
 | --- | --- |
 | `IDPS/include/canidps.h`, `src/idps_wire.c` | 버전 1 고정 길이 big-endian IPC. 원본 CAN storage와 잘못된 DLC도 보안 관측으로 보존한다. C 구조체 padding을 전송하지 않는다. |
-| `IDPS/src/idps_client.c` | 동일 UID local peer, nonblocking 관측/적용 결과 전송, 명시적 전체 요청 deadline, 순번·정책 hash 검증과 오류 시 우회 |
+| `IDPS/src/idps_client.c` | worker 전용 UID 및 소켓 소유권·권한 검사, nonblocking 관측/적용 결과 전송, 명시적 전체 요청 deadline, 순번·정책 hash 검증과 오류 시 우회 |
 | `IDPS/src/idps_main.c` | 별도 C11 프로세스. SIL 정의에 묶인 등록 패턴 정책, 원본 관측·보안 후보·실제 적용 결과 기록 |
 | `ECU/src/gateway/idps_adapter.*` | 기존 codec/cache 연결. 판정을 기다릴 때 cache mutex를 잡지 않는다. 정상 반영·기존 거부·추가 거부를 구분한다. |
 | `ECU/src/gateway/idps_environment.cpp` | 현재 namespace inode·ifindex·vxcan kind와 root 소유 marker·run ID 확인 |
@@ -45,7 +45,7 @@ Gateway 활성화에는 socket·mode·recovery·marker·run ID가 필요하다. 
 | 적용 위치 | 이미 존재하는 Gateway cache 반영 경계를 사용한다. 기존 차량 역할·권한 경계를 유지한다. | 같은 CAN에서 다른 ECU가 이미 받은 frame을 제거하거나 버스 DoS를 해소하는 기능은 아니다. |
 | 차량 사양 | 현재 CAN YAML의 프로젝트 PDU를 사용한다. 공개 RAV4 전환이나 현대 AutoHack용 decoder 완료를 가정하지 않는다. | OEM/차종별 신호·권한·운영 상태 정의 확보 후 별도 정책으로 검증한다. |
 | 등록 패턴 | 공개 N-IDPS의 등록 패턴·적용 전 검증 취지를 참고했다. 시험 signature는 유효 범위 RPM=7000이며 추가 거부 경로를 확인하는 인위적 fixture다. | 이 값이 공격이라는 실차 근거는 없다. 실제 배포 정책으로 사용하지 않는다. |
-| 실행 플랫폼 | Linux C worker와 Gateway C++ process를 분리해 worker 종료/지연을 우회한다. | MCU/RTOS의 task·메모리·watchdog 격리와 같지 않다. 같은 UID·root·kernel 장애는 격리하지 못한다. |
+| 실행 플랫폼 | Linux C worker와 Gateway C++ process를 분리해 worker 종료/지연을 우회한다. | MCU/RTOS의 task·메모리·watchdog 격리와 같지 않다. 일반 작업 계정과 두 전용 서비스 계정을 분리한다. 전용 계정 자체·root·kernel 침해는 범위 밖이다. |
 | 오류 시 전달 유지 | 사용자가 선택한 추가 예방 오류 처리다. 기존 CRC/counter/범위·권한·상태 검사를 해제하지 않는다. | 실제 기능별 fail-open/fail-closed는 안전 분석·OEM 요구로 별도 결정해야 한다. |
 | cache/BodyControl | 추가 거부 frame은 정상값과 freshness를 갱신하지 않는다. 기존 stale 표시와 차량 상태 검사를 유지한다. | 0x100이 차단되어 freshness가 저하되면 Window 요청도 거부될 수 있다. 전체 LIN/BodyControl 영향 시험은 별도다. |
 | 복구 | 실행자가 선택한 restart/reconnect 동작과 정책·순번 검증을 구현한다. | 자동 복구 시간·재시도 정책을 OEM 값으로 만들지 않는다. stateful 탐지는 별도 재동기화가 필요하다. |
@@ -64,7 +64,8 @@ root 가상 CAN 실행 요청 명령:
 
 ```bash
 cd /home/shsh/chakan-security
-bash ECU/scripts/run/idps-can-test.sh --decision-timeout-us 20000
+# 서비스 계정과 배포 이미지 준비는 IDPS/README.md의 Gateway IPC 절 참조
+sudo bash "$DEPLOY/ECU/scripts/run/idps-can-test.sh" --decision-timeout-us 20000
 ```
 
 `20000us`는 이 재현 명령의 명시적 시험 입력이며 배포 기본값이 아니다. 이 시험은 새로 소유한 namespace에서 관측·등록 패턴 추가 거부·worker 종료 시 전달 유지를 비교한다. 결과는 `IDPS/docs/results/*_idps_can_*/`에 저장한다. 정상 30분, 공격 seed 고정 5회, 전체 CAN→SOME/IP p99·BodyControl·복구·부하 장시간 시험까지 통과했다는 뜻은 아니다.

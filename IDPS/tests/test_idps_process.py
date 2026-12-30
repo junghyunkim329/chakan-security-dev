@@ -16,9 +16,12 @@ DEFINITION = '42' * 32  # Explicit synthetic SIL identity, never a deployment de
 @pytest.fixture(scope='module')
 def worker(tmp_path_factory):
     build = tmp_path_factory.mktemp('idps-build')
-    subprocess.run(['cmake', '-S', str(ROOT / 'IDPS'), '-B', str(build)], check=True, capture_output=True)
-    result = subprocess.run(['cmake', '--build', str(build), '--target', 'canidpsd'], capture_output=True, text=True)
-    assert result.returncode == 0, result.stderr
+    runtime = build / 'policy.o'
+    flags = ['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-I', str(ROOT/'IDPS/include')]
+    subprocess.run([*flags, '-c', ROOT/'IDPS/src/runtime_policy.c', '-o', runtime], check=True)
+    subprocess.run([*flags, '-include', ROOT/'IDPS/tests/support/local_accounts.h',
+                    ROOT/'IDPS/src/idps_main.c', ROOT/'IDPS/src/idps_wire.c', runtime,
+                    '-ljson-c', '-lcrypto', '-o', build/'canidpsd'], check=True)
     return build / 'canidpsd'
 
 def policy_file(folder, rules=(), purpose='observation'):

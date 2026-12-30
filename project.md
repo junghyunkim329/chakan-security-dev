@@ -482,7 +482,7 @@ vSomeIP을 사용해 SOME/IP message, Service Discovery, request/response와 eve
 | Gateway 상태 | 모든 PDU를 한 번 이상 정상 수신 전 `Startup`, 하나라도 freshness가 FRESH가 아니거나 연속 오류 ≥ 3이면 `Degraded`, 아니면 `Running`, 종료 시 `Shutdown` | §8.1 상태 목록 |
 | payload timestamp | Gateway가 payload에 쓰인 PDU 중 가장 최근 정상 frame을 `read()`한 시각 (CLOCK_MONOTONIC, µs) | §7.2 "source timestamp" |
 | 지연 측정 | AP consumer가 event를 받은 시각 − payload timestamp. 같은 VM이라 monotonic clock 공유. "발행"까지가 아니라 "수신"까지이므로 §15.2보다 엄격 | §15.2 p99 50ms |
-| 실행 계정 | Phase 3 Gateway·VehicleState consumer·ECU는 작업 폴더 주인 계정(non-root). BodyControl은 §7.3의 별도 배포 UID/GID를 사용 | §11.1 non-root와 BodyControl 요청자 분리 |
+| 실행 계정 | Phase 3 기본 Gateway·VehicleState consumer·ECU는 작업 폴더 주인 계정(non-root). IDPS를 연결하는 Gateway는 §10.1의 전용 서비스 계정으로 기동. BodyControl은 §7.3의 별도 배포 UID/GID를 사용 | §11.1 non-root와 BodyControl 요청자 분리 |
 | vSomeIP local socket | namespace마다 다른 `network` 이름(`vsomeip-sil-gateway`, `vsomeip-sil-ap`) | namespace는 `/tmp` 파일을 공유하므로 routing manager 충돌 방지 |
 | SD initial delay | 10~100ms 범위만 설정. vSomeIP가 범위 안에서 난수로 고르며 seed 고정 불가 | §7.1 "결정적 seed"는 vSomeIP 설정으로 구현 불가 → 한계로 기록 |
 | 잘못된 요청 | 비어 있지 않은 `GetSnapshot` 요청은 `E_MALFORMED_MESSAGE`로 거부하고 security event 기록 | §7.2 |
@@ -653,6 +653,13 @@ DID는 프로젝트 내부 값이며 OEM DID가 아니다.
 대시보드는 모니터링 경로이며 차량 제어권을 갖지 않는다. Dashboard가 정지해도 ECU와 Gateway 통신은 계속되어야 한다.
 
 ### 10.1 IDS 대시보드 연동과 IDPS 확장 방향 (2026-11-24 사용자 지정)
+
+**이슈 #1 서비스 계정 결정 (2026-12-30, 사용자 확정).** 일반 작업 계정이 침해되어도 해당 계정으로 IDPS 관측·적용 기록 또는 Gateway 판정을 제출할 수 없어야 한다. IDPS가 활성화된 Gateway는 `vehicle-gateway`, worker는 `vehicle-idps` 전용 non-root 계정으로 실행한다. UID/GID는 배포 시 조회하고 두 계정과 primary group을 각각 구분한다. 작업 계정은 두 서비스 그룹에 소속되지 않는다. 신뢰한 빌드를 root 소유 이미지에 설치하고 실행 파일·라이브러리·설정·실행 경로와 worker 증거 디렉터리를 작업 계정의 쓰기 범위 밖에 둔다.
+
+소켓 디렉터리는 root:worker 전용 그룹 0771, 상위 디렉터리는 root 소유로 그룹·기타 쓰기를 금지한다. worker는 Gateway 그룹을 supplementary group으로 받아 worker:Gateway 그룹 소켓을 0660으로 설정한다. Gateway는 소켓의 소유자·그룹·모드와 연결된 worker의 커널 UID를 검사하고, worker는 accept 후 Gateway UID 확인을 마친 다음 메시지를 읽는다. 새 연결마다 SO_PEERCRED를 다시 검사한다. PID는 관측 순번의 연속성 처리에만 사용한다. 인증이 실패하면 정상 포렌식 레코드를 작성하지 않고 기존 Gateway의 BYPASS 및 baseline 검증을 적용한다. 배포자·root·전용 계정 자체의 침해는 이 SIL 검증 범위 밖이다.
+
+근거는 누적 UN R155 §7.3.7(c), 지정 KISA 매뉴얼의 외부 입력 검증·로그 보호, [COVESA vSomeIP 로컬 자격 검사](https://github.com/COVESA/vsomeip/blob/master/documentation/vsomeipConfiguration.md#security)와 [AOSP 차량 HAL 역할 분리](https://android.googlesource.com/platform/system/sepolicy/+/refs/heads/main/private/hal_vehicle.te)다. 계정 이름과 Linux 권한은 이 SIL의 배포 선택이다.
+
 
 IDS는 향후 IDPS로 발전할 가능성을 열어두고 제작하며, 대시보드를 만들어 탐지 결과와 연결한다. 현재 확정 범위는 이 확장 방향과 대시보드 연동 목표이며, 예방·차단 기능을 활성화한다는 결정은 아니다.
 
